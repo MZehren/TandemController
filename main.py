@@ -1,98 +1,174 @@
+"""
+TandemController: several players, one controller.
+
+Every gamepad plugged into the computer is merged into a single virtual Xbox 360
+controller that any game can use, like the "Double Driver" mode of Trackmania Turbo:
+  - sticks and triggers are the average of all the real controllers,
+  - a button is pressed as soon as one player presses it.
+
+Requirements: Windows with the ViGEmBus driver (installed along with vgamepad), or Linux.
+Tip: hide the real controllers from the game with HidHide, so that it only sees the virtual one.
+"""
+
+import os
+import time
+
+# Keep reading the controllers while the game window has the focus.
+# This must be set before pygame is imported.
+os.environ["SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS"] = "1"
+
 import pygame
+from pygame._sdl2 import controller as sdl_controller
 import vgamepad as vg
-import numpy as np
+
+UPDATES_PER_SECOND = 250
+VIRTUAL_PAD_DETECTION_TIMEOUT = 3  # seconds
+
+# SDL reports sticks as integers in [-32768, 32767] and triggers in [0, 32767].
+AXIS_MAX = 32767
+
+# SDL gives the same names to the buttons of every controller brand,
+# so a PlayStation "Cross" is CONTROLLER_BUTTON_A, just like an Xbox "A".
+SDL_TO_XBOX_BUTTONS = {
+    pygame.CONTROLLER_BUTTON_A: vg.XUSB_BUTTON.XUSB_GAMEPAD_A,
+    pygame.CONTROLLER_BUTTON_B: vg.XUSB_BUTTON.XUSB_GAMEPAD_B,
+    pygame.CONTROLLER_BUTTON_X: vg.XUSB_BUTTON.XUSB_GAMEPAD_X,
+    pygame.CONTROLLER_BUTTON_Y: vg.XUSB_BUTTON.XUSB_GAMEPAD_Y,
+    pygame.CONTROLLER_BUTTON_LEFTSHOULDER: vg.XUSB_BUTTON.XUSB_GAMEPAD_LEFT_SHOULDER,
+    pygame.CONTROLLER_BUTTON_RIGHTSHOULDER: vg.XUSB_BUTTON.XUSB_GAMEPAD_RIGHT_SHOULDER,
+    pygame.CONTROLLER_BUTTON_LEFTSTICK: vg.XUSB_BUTTON.XUSB_GAMEPAD_LEFT_THUMB,
+    pygame.CONTROLLER_BUTTON_RIGHTSTICK: vg.XUSB_BUTTON.XUSB_GAMEPAD_RIGHT_THUMB,
+    pygame.CONTROLLER_BUTTON_BACK: vg.XUSB_BUTTON.XUSB_GAMEPAD_BACK,
+    pygame.CONTROLLER_BUTTON_START: vg.XUSB_BUTTON.XUSB_GAMEPAD_START,
+    pygame.CONTROLLER_BUTTON_GUIDE: vg.XUSB_BUTTON.XUSB_GAMEPAD_GUIDE,
+    pygame.CONTROLLER_BUTTON_DPAD_UP: vg.XUSB_BUTTON.XUSB_GAMEPAD_DPAD_UP,
+    pygame.CONTROLLER_BUTTON_DPAD_DOWN: vg.XUSB_BUTTON.XUSB_GAMEPAD_DPAD_DOWN,
+    pygame.CONTROLLER_BUTTON_DPAD_LEFT: vg.XUSB_BUTTON.XUSB_GAMEPAD_DPAD_LEFT,
+    pygame.CONTROLLER_BUTTON_DPAD_RIGHT: vg.XUSB_BUTTON.XUSB_GAMEPAD_DPAD_RIGHT,
+}
+
+
+def instance_id(pad):
+    """Unique id of a controller, stable for as long as it stays plugged in."""
+    return pad.as_joystick().get_instance_id()
+
+
+def average_axis(pads, axis):
+    """
+    Average position of an axis over all the pads, as a float:
+    in [-1, 1] for the sticks and in [0, 1] for the triggers.
+    """
+    if not pads:
+        return 0.0
+    positions = [max(-1.0, pad.get_axis(axis) / AXIS_MAX) for pad in pads]
+    return sum(positions) / len(positions)
+
+
+def is_pressed_by_anyone(pads, button):
+    return any(pad.get_button(button) for pad in pads)
 
 
 class TandemController:
-    PYGAME_TO_VGAME_BUTTONS = {
-        0: vg.XUSB_BUTTON.XUSB_GAMEPAD_A,
-        1: vg.XUSB_BUTTON.XUSB_GAMEPAD_B,
-        2: vg.XUSB_BUTTON.XUSB_GAMEPAD_X,
-        3: vg.XUSB_BUTTON.XUSB_GAMEPAD_Y,
-        4: vg.XUSB_BUTTON.XUSB_GAMEPAD_LEFT_SHOULDER,
-        5: vg.XUSB_BUTTON.XUSB_GAMEPAD_RIGHT_SHOULDER,
-        6: vg.XUSB_BUTTON.XUSB_GAMEPAD_BACK,
-        7: vg.XUSB_BUTTON.XUSB_GAMEPAD_START,
-        8: vg.XUSB_BUTTON.XUSB_GAMEPAD_LEFT_THUMB,
-        9: vg.XUSB_BUTTON.XUSB_GAMEPAD_RIGHT_THUMB,
-    }
-
     def __init__(self):
-        # Get real joystick
         pygame.init()
-        pygame.joystick.init()
-        self.joysticks = {}
+        sdl_controller.init()
 
-        # Set virtual joystick
-        self.virtualController = vg.VX360Gamepad()
+        self.real_pads = {}  # instance id -> sdl_controller.Controller
+        self.virtual_pad_id = None
+        for device_index in range(sdl_controller.get_count()):
+            if sdl_controller.is_controller(device_index):
+                self.add_real_pad(device_index)
+
+        self.virtual_pad = vg.VX360Gamepad()
+        self.virtual_pad_id = self.wait_for_virtual_pad()
         self.running = True
 
-    def _on_axis_motion(self, event):
+    def wait_for_virtual_pad(self):
         """
-        Map the pygame joystick to the virutal controller
+        Find the instance id of our own virtual controller, so that it is never
+        averaged with the real ones.
+
+        It shows up like any other controller and has the same name as a real
+        Xbox 360 pad, so we recognize it as the first new controller appearing
+        right after it was created.
         """
-        if event.axis == 0 or event.axis == 1:
-            self.virtualController.left_joystick_float(
-                np.clip(np.mean([j.get_axis(0) for j in self.joysticks.values()]), -1, 1), np.clip(np.mean([j.get_axis(1) for j in self.joysticks.values()]) * -1, -1, 1)
-            )
-        elif event.axis == 2 or event.axis == 3:
-            self.virtualController.right_joystick_float(
-                np.clip(np.mean([j.get_axis(2) for j in self.joysticks.values()]), -1, 1), np.clip(np.mean([j.get_axis(3) for j in self.joysticks.values()]) * -1, -1, 1)
-            )
-        elif event.axis == 4:
-            self.virtualController.left_trigger_float(np.clip(np.mean([j.get_axis(4) for j in self.joysticks.values()]) / 2 + 0.5, 0, 1))
-        elif event.axis == 5:
-            self.virtualController.right_trigger_float(np.clip(np.mean([j.get_axis(5) for j in self.joysticks.values()]) / 2 + 0.5, 0, 1))
+        self.virtual_pad.update()
+        deadline = time.monotonic() + VIRTUAL_PAD_DETECTION_TIMEOUT
+        while time.monotonic() < deadline:
+            for event in pygame.event.get(pygame.CONTROLLERDEVICEADDED):
+                pad_id = instance_id(sdl_controller.Controller(event.device_index))
+                if pad_id not in self.real_pads:
+                    return pad_id
+            time.sleep(0.05)
 
-    def _on_button_press(self, event, aggregation=np.max):
+        print("Warning: the virtual controller was not detected. If it shows up later, it will be averaged in.")
+        return None
 
-        if aggregation([j.get_button(event.button) for j in self.joysticks.values()]):
-            self.virtualController.press_button(button=self.PYGAME_TO_VGAME_BUTTONS.get(event.button))
-        else:
-            self.virtualController.release_button(button=self.PYGAME_TO_VGAME_BUTTONS.get(event.button))
-
-    def _on_device_added(self, event):
-        joy = pygame.joystick.Joystick(event.device_index)
-        joy.init()
-        jid = joy.get_instance_id()
-        if hasattr(joy, "get_name") and "Xbox 360 Controller" in joy.get_name():
+    def add_real_pad(self, device_index):
+        pad = sdl_controller.Controller(device_index)
+        pad_id = instance_id(pad)
+        if pad_id == self.virtual_pad_id or pad_id in self.real_pads:
             return
-        self.joysticks[jid] = joy
-        print(f"Joystick {jid} added.")
 
-    def _on_device_removed(self, event):
-        jid = event.instance_id
-        if jid in self.joysticks:
-            del self.joysticks[jid]
-            print(f"Joystick {jid} removed.")
+        self.real_pads[pad_id] = pad
+        print(f"+ {pad.name} connected ({len(self.real_pads)} controller(s))")
 
-    def _on_quit(self, event):
-        self.running = False
+    def remove_real_pad(self, pad_id):
+        pad = self.real_pads.pop(pad_id, None)
+        if pad is None:
+            return
+
+        print(f"- {pad.name} disconnected ({len(self.real_pads)} controller(s))")
+        pad.quit()
+
+    def handle_events(self):
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:  # sent by SDL on Ctrl+C
+                self.running = False
+            elif event.type == pygame.CONTROLLERDEVICEADDED:
+                self.add_real_pad(event.device_index)
+            elif event.type == pygame.CONTROLLERDEVICEREMOVED:
+                self.remove_real_pad(event.instance_id)
+
+    def update_virtual_pad(self):
+        pads = list(self.real_pads.values())
+
+        # The Y axes point down in SDL but up on the virtual Xbox controller.
+        self.virtual_pad.left_joystick_float(
+            x_value_float=average_axis(pads, pygame.CONTROLLER_AXIS_LEFTX),
+            y_value_float=-average_axis(pads, pygame.CONTROLLER_AXIS_LEFTY),
+        )
+        self.virtual_pad.right_joystick_float(
+            x_value_float=average_axis(pads, pygame.CONTROLLER_AXIS_RIGHTX),
+            y_value_float=-average_axis(pads, pygame.CONTROLLER_AXIS_RIGHTY),
+        )
+        self.virtual_pad.left_trigger_float(
+            value_float=average_axis(pads, pygame.CONTROLLER_AXIS_TRIGGERLEFT)
+        )
+        self.virtual_pad.right_trigger_float(
+            value_float=average_axis(pads, pygame.CONTROLLER_AXIS_TRIGGERRIGHT)
+        )
+
+        for sdl_button, xbox_button in SDL_TO_XBOX_BUTTONS.items():
+            if is_pressed_by_anyone(pads, sdl_button):
+                self.virtual_pad.press_button(button=xbox_button)
+            else:
+                self.virtual_pad.release_button(button=xbox_button)
+
+        self.virtual_pad.update()
 
     def run(self):
-        while self.running:
-            flag = False
-            for event in pygame.event.get():
-                print(event)
-                flag = True
-                etype = event.type
-                if etype == pygame.QUIT:
-                    self._on_quit(event)
-                elif etype == pygame.JOYAXISMOTION:
-                    self._on_axis_motion(event)
-                elif etype == pygame.JOYBUTTONDOWN:
-                    self._on_button_press(event)
-                elif etype == pygame.JOYBUTTONUP:
-                    self._on_button_press(event)
-                elif etype == pygame.JOYDEVICEADDED:
-                    self._on_device_added(event)
-                elif etype == pygame.JOYDEVICEREMOVED:
-                    self._on_device_removed(event)
-
-            if flag:
-                self.virtualController.update()
-
-        pygame.quit()
+        print("Running. Press Ctrl+C to stop.")
+        clock = pygame.time.Clock()
+        try:
+            while self.running:
+                self.handle_events()
+                self.update_virtual_pad()
+                clock.tick(UPDATES_PER_SECOND)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            pygame.quit()
 
 
 if __name__ == "__main__":
